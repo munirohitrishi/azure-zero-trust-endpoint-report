@@ -1,0 +1,13 @@
+# Working copies
+*.xlsx
+
+# Reports contain real hostnames and IPs. Never commit them.
+zt-report*/
+report.html
+endpoints.csv
+findings.csv
+resource_types.csv
+.env
+*.pem
+*.key
+__pycache__/
