@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only Azure endpoint inventory and zero trust check (version 2).
+"""Read-only Azure endpoint inventory and zero trust check (version 4).
 
 Lists external and internal endpoints for every resource it can see, checks
 common hardening settings, and writes:
@@ -9,21 +9,30 @@ It runs only Azure CLI "list", "show" and "rest --method get" commands, and
 "kubectl get" with --kubectl. It changes nothing and does not ask for keys or
 secrets. Only host names are kept from URLs, never paths or query strings.
 
+For every endpoint it shows whether it is public, and whether Azure WAF,
+Cloudflare or your identity-aware proxy (IAP) is in front of it.
+  --resolve  adds DNS lookups. Needed to find Cloudflare and most IAP setups.
+  --probe    also opens one normal connection to each public endpoint.
+             Use it only with approval from the owner.
+
 Usage:
   python3 azure_zt_report.py -g my-dev-rg
   python3 azure_zt_report.py -g my-dev-rg -g my-test-rg --resolve --kubectl
   python3 azure_zt_report.py --all            (whole current subscription)
+  python3 azure_zt_report.py -g my-dev-rg --resolve --iap-host proxy.example.com --iap-cidr 192.0.2.0/24
 """
 import argparse
 import csv
 import datetime
 import html
+import http.client
 import ipaddress
 import json
 import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -213,17 +222,45 @@ HOSTNAME = re.compile(r"^(\*\.)?([a-z0-9_]([a-z0-9_-]{0,62}[a-z0-9_])?\.)+[a-z][
 SHARED_HOSTS = {"management.azure.com", "login.microsoftonline.com", "login.windows.net", "portal.azure.com",
                 "schema.management.azure.com", "ml.azure.com", "ai.azure.com", "web.azuresynapse.net"}
 
+# Published at https://www.cloudflare.com/ips/ (list last changed 28 Sep 2023).
+CLOUDFLARE = [ipaddress.ip_network(n) for n in (
+    "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "104.16.0.0/13", "104.24.0.0/14", "108.162.192.0/18",
+    "131.0.72.0/22", "141.101.64.0/18", "162.158.0.0/15", "172.64.0.0/13", "173.245.48.0/20", "188.114.96.0/20",
+    "190.93.240.0/20", "197.234.240.0/22", "198.41.128.0/17", "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32",
+    "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32")]
+
+# Endpoint types that serve web traffic, so a WAF or IAP should be in front of them.
+WEB = {"Web / Function app", "Web app slot", "Static Web App", "Container App", "API Management", "Logic App",
+       "Container Instance", "Application Gateway", "Application Gateway listener", "App Gateway for Containers",
+       "App Gateway for Containers frontend", "Front Door endpoint", "Front Door custom domain", "Front Door (classic)",
+       "CDN endpoint", "Kubernetes ingress", "Kubernetes gateway", "Kubernetes service (LoadBalancer)"}
+# These may or may not carry web traffic. The result is shown, but no finding is raised.
+MAYBE_WEB = {"Load balancer", "Public IP", "Traffic Manager", "Firewall DNAT rule", "Azure Firewall",
+             "Public DNS record (A)", "Public DNS record (AAAA)", "Public DNS record (CNAME)"}
+# Never contacted by --probe: hosts shared with other customers, or possibly owned by others.
+NO_TEST = {"Logic App", "Firewall DNAT rule", "Public DNS record (A)", "Public DNS record (AAAA)",
+           "Public DNS record (CNAME)", "AI Video Indexer", "Bot Service", "Traffic Manager"}
+PORTS = {"SQL server": 1433, "PostgreSQL": 5432, "MySQL": 3306, "Redis": 6380, "SQL Managed Instance": 3342}
+
 findings, endpoints, cache = [], [], {}
+cache_extra, IAP_NETS = {}, []  # policies from other groups, IAP ranges
+GROUP_TAGS = {}
+OWNER_WORDS = ("owner", "contact", "responsible", "custodian", "maintainer", "steward")
+FRONTS, ORIGINS, LOCKS = {}, {}, {}  # host -> WAF in front, backend host -> WAF, resource ID -> access rules
 
 
 # ---------- helpers ----------
 
+# The only commands this script can run. Anything else is refused.
+ALLOWED = (("az", "account", "show"), ("az", "group", "show"), ("az", "group", "list"), ("az", "resource", "show"),
+           ("az", "resource", "list"), ("az", "role", "assignment", "list"), ("az", "rest", "--method", "get", "--url"),
+           ("kubectl", "get"))
+ARM_HOSTS = {"management.azure.com", "management.usgovcloudapi.net", "management.chinacloudapi.cn"}
+
+
 def run(cmd):
     """Run one read-only command. Returns (data, error)."""
-    words = [w for w in cmd[1:5] if not w.startswith("-")]
-    safe = (cmd[0] == "kubectl" and words[0] in ("get", "config")) or (
-        cmd[0] == "az" and ("list" in words or "show" in words or cmd[1:4] == ["rest", "--method", "get"]))
-    if not safe:
+    if not any(tuple(cmd[:len(a)]) == a for a in ALLOWED):
         raise RuntimeError(f"Blocked, not a read-only command: {' '.join(cmd)}")
     exe = shutil.which(cmd[0])
     if not exe:
@@ -258,6 +295,8 @@ def child(rid, path, api):
         url = data.get("nextLink")
         if not url:
             return items, None
+        if urlsplit(url).hostname not in ARM_HOSTS:  # the sign-in token must only go to Azure
+            return None, "Azure returned an unexpected next page address"
     return items, None
 
 
@@ -281,6 +320,15 @@ def is_private(ip):
     except ValueError:
         return None
     return any(addr in n for n in PRIVATE_NETS if n.version == addr.version)
+
+
+def inside(item, nets):
+    """True if an address or network is fully within one of the networks."""
+    try:
+        net = ipaddress.ip_network(str(item), strict=False)
+    except ValueError:
+        return False
+    return any(n.version == net.version and net.subnet_of(n) for n in nets)
 
 
 def to_host(value):
@@ -318,6 +366,26 @@ def harvest(obj, wanted=False, found=None):
     return found
 
 
+def owner_of(tags, group_tags):
+    """Name of the owner tag, from the resource or its resource group. Values are shown only with --show-owner."""
+    def find(found):
+        for k, v in (found or {}).items():
+            name = k.lower()
+            if name in ARGS.owner_tag or any(w in name for w in OWNER_WORDS):
+                if not str(v or "").strip():
+                    return f"{k} is empty"
+                return f"{k}: {v}" if ARGS.show_owner else f"Yes ({k})"
+        return None
+
+    own, inherited = find(tags), find(group_tags)
+    if own:
+        return own
+    if inherited:
+        return f"From resource group: {inherited}"
+    names = sorted(k for k in (tags or {}) if not k.lower().startswith("hidden-"))
+    return f"No owner tag. Has: {', '.join(names[:8])}" if names else "No tags"
+
+
 class Res:
     """One Azure resource."""
 
@@ -329,8 +397,7 @@ class Res:
         self.p = raw.get("properties") or {}
         self.label, self.area, self.default, self.rate = TYPES.get(
             self.type, (raw.get("type", ""), "Other", UNK, "R"))
-        keys = {k.lower() for k in (raw.get("tags") or {})}
-        self.owner = "Yes" if any("owner" in k or "contact" in k for k in keys) else "No"
+        self.owner = owner_of(raw.get("tags"), GROUP_TAGS.get(self.group.lower())) if self.id else "Not applicable"
         self.links = rows(self.p, "privateEndpointConnections")
 
     def add(self, status, check, detail, fix="", req="", cis="", priority="High"):
@@ -344,7 +411,7 @@ class Res:
     def endpoint(self, host, level, label=None):
         endpoints.append(dict(exposure=level, type=label or self.label, resource=self.name, group=self.group,
                               endpoint=host or "(no host name returned)", private_endpoints=len(self.links),
-                              owner_tag=self.owner, dns=""))
+                              owner_tag=self.owner, dns="", answers="Not tested", http_status="Not tested", rid=self.id.lower()))
 
 
 def shell(area, name, group, label):
@@ -489,8 +556,8 @@ def rate(r, level):
         r.add(GAP, "Endpoint is private", note + (". Public access is still open" if r.links else ""),
               "Add a private endpoint and DNS, test, then disable public access", "1", "4.8, 12.2")
     elif level == EXT:
-        r.add(REVIEW, "External endpoint is justified and protected", note,
-              "Record the reason, and confirm an identity-aware proxy or WAF covers it", "1, 2", "4.8, 13.10")
+        r.add(REVIEW, "Public endpoint has a documented reason", note,
+              "Record the owner and reason, or make it private", "1, 2", "4.8, 13.10")
     elif level == LIM:
         r.add(REVIEW, "Allowed networks are approved", note, "Review the allowed networks and IP ranges", "1, 3",
               "4.4, 13.4")
@@ -558,6 +625,8 @@ def web(r):
                "Disable FTP", "3", "4.8", "Medium")
         r.test(c.get("remoteDebuggingEnabled") is not True, "Remote debugging is off",
                f"On: {c.get('remoteDebuggingEnabled')}", "Turn it off", "3", "4.8")
+        access_rules(r, rows(c, "ipSecurityRestrictions"), "ipAddress",
+                     str(c.get("ipSecurityRestrictionsDefaultAction")), c.get("scmIpSecurityRestrictionsUseMain") is True)
         limited = any(x.get("action") == "Allow" and str(x.get("ipAddress")).lower() not in ANY_SOURCE
                       for x in rows(c, "ipSecurityRestrictions"))
         r.add(PASS if limited else REVIEW, "Access restrictions are set", f"Set: {limited}",
@@ -606,6 +675,7 @@ def registry(r):
 def container_app(r):
     ingress = dig(r.p, "configuration", "ingress")
     if ingress:
+        access_rules(r, rows(ingress, "ipSecurityRestrictions"), "ipAddressRange", "", True)
         r.test(ingress.get("allowInsecure") is not True, "HTTPS only is on",
                f"Plain HTTP allowed: {ingress.get('allowInsecure')}", "Turn off insecure connections", "3, 6", "3.10")
 
@@ -721,7 +791,20 @@ def frontends(r):
             for host in (q.get("hostNames") or []) + [q.get("hostName")]:
                 if host:
                     r.endpoint(host, EXT if outside else INT, "Application Gateway listener")
-        waf = bool(p.get("firewallPolicy")) or dig(p, "webApplicationFirewallConfiguration", "enabled") is True
+        whole = waf_state(dig(p, "firewallPolicy", "id"), p.get("webApplicationFirewallConfiguration"))
+        waf = whole != "No WAF"
+        for f in fronts:
+            if dig(f, "properties", "publicIPAddress", "id"):
+                FRONTS[str(public_ip(f["properties"]["publicIPAddress"]["id"])).lower()] = (r.name, whole)
+        for x in rows(p, "httpListeners"):
+            q = x.get("properties") or {}
+            own = waf_state(q["firewallPolicy"].get("id")) if q.get("firewallPolicy") else whole
+            for host in (q.get("hostNames") or []) + [q.get("hostName")]:
+                if host:
+                    FRONTS[host.lower()] = (r.name, own)
+        for pool in rows(p, "backendAddressPools"):
+            for b in rows(pool, "properties", "backendAddresses"):
+                ORIGINS[str(b.get("fqdn") or b.get("ipAddress")).lower()] = (r.name, whole)
         r.test(waf, "WAF is attached", f"WAF: {waf}", "Attach a WAF policy in Prevention mode", "2", "13.10")
         plain = [x.get("name") for x in rows(p, "httpListeners") if dig(x, "properties", "protocol") == "Http"]
         r.add(REVIEW if plain else PASS, "Listeners use HTTPS", f"HTTP: {', '.join(map(str, plain)) or 'none'}",
@@ -735,8 +818,62 @@ def frontends(r):
             r.test(set(kinds) == {"AAD"}, "VPN users sign in with Entra ID", ", ".join(kinds),
                    "Use Entra ID with MFA", "3", "6.4")
     if outside:
-        r.add(REVIEW, "External endpoint is justified and protected", "Has a public front end",
-              "Record the reason, and confirm an identity-aware proxy or WAF covers it", "1, 2", "4.8, 13.10")
+        r.add(REVIEW, "Public endpoint has a documented reason", "Has a public front end",
+              "Record the owner and reason, or make it private", "1, 2", "4.8, 13.10")
+
+
+def waf_state(policy_id, old_config=None):
+    """Prevention, Detection only, No WAF or WAF not confirmed."""
+    if policy_id:
+        key = str(policy_id).lower()
+        if key not in cache:  # the policy can be in a resource group that was not requested
+            full, err = az("resource", "show", "--ids", policy_id)
+            if err or not full:
+                return "WAF not confirmed"
+            cache_extra[key] = full
+        p = (cache.get(key) or cache_extra.get(key) or {}).get("properties") or {}
+        q = dig(p, "policySettings") or {}
+        if (q.get("state") or q.get("enabledState")) != "Enabled":
+            return "No WAF"
+        return "Prevention" if q.get("mode") == "Prevention" else "Detection only"
+    if dig(old_config, "enabled") is True:
+        return "Prevention" if dig(old_config, "firewallMode") == "Prevention" else "Detection only"
+    return "No WAF"
+
+
+def access_rules(r, rules, key, default, scm):
+    """Work out who the app accepts traffic from: everyone, listed networks, or only a proxy."""
+    allow = [x for x in rules if str(x.get("action")).lower() == "allow"]
+    if not allow or any(str(x.get(key)).lower() in ANY_SOURCE for x in allow) or \
+            (default.lower() == "allow"):
+        LOCKS[r.id.lower()] = ("Open", "", scm)
+        return
+    via, other, notes = set(), [], []
+    for x in allow:
+        value = str(x.get(key) or x.get("vnetSubnetResourceId") or "").strip()
+        if x.get("vnetSubnetResourceId"):
+            via.add("private network")
+        elif value.lower() == "azurefrontdoor.backend":
+            via.add("Azure Front Door")
+            if not dig(x, "headers", "x-azure-fdid"):
+                notes.append("any Front Door customer can pass: add your Front Door ID")
+        else:
+            for part in value.split(","):
+                try:
+                    net = ipaddress.ip_network(part.strip(), strict=False)
+                except ValueError:
+                    other.append(part)
+                    continue
+                if inside(net, CLOUDFLARE):
+                    via.add("Cloudflare")
+                elif inside(net, IAP_NETS):
+                    via.add(ARGS.iap_name)
+                else:
+                    other.append(part)
+    if other:
+        LOCKS[r.id.lower()] = ("Listed", f"also allows {', '.join(other[:5])}", scm)
+    else:
+        LOCKS[r.id.lower()] = ("Weak" if notes else "Proxy only", "; ".join([", ".join(sorted(via)), *notes]), scm)
 
 
 def firewall_policy(r):
@@ -774,17 +911,59 @@ def waf_policy(r):
 def front_door(r):
     if "frontdoor" not in str(dig(r.raw, "sku", "name")).lower():
         return  # classic CDN: its endpoints are separate resources
-    domains, err = child(r.id, "customDomains", "2023-05-01")
-    for d in domains or []:
-        r.endpoint(dig(d, "properties", "hostName"), EXT, "Front Door custom domain")
-    if err:
-        r.add(UNCHECKED, "Custom domains are listed", err, "Check the Domains page", "1", "1.1")
     policies, err = child(r.id, "securityPolicies", "2023-05-01")
+    covered = {}
     if err:
         r.add(UNCHECKED, "WAF is attached", err, "Check the Security policies page", "2", "13.10")
-    else:
-        r.test(bool(policies), "WAF is attached", f"Security policies: {len(policies or [])}",
-               "Attach a WAF policy to every domain", "2", "13.10")
+    for x in policies or []:
+        state = waf_state(dig(x, "properties", "parameters", "wafPolicy", "id"))
+        for link in rows(x, "properties", "parameters", "associations"):
+            covered.update({str(d.get("id")).lower(): state for d in rows(link, "domains")})
+    missing = "WAF not confirmed" if err else "No WAF"
+    domains, err2 = child(r.id, "customDomains", "2023-05-01")
+    if err2:
+        r.add(UNCHECKED, "Custom domains are listed", err2, "Check the Domains page", "1", "1.1")
+    names = [(str(d.get("id")).lower(), dig(d, "properties", "hostName"), "custom domain") for d in domains or []]
+    names += [(k, dig(v, "properties", "hostName"), "") for k, v in cache.items()
+              if k.startswith(r.id.lower() + "/afdendpoints/")]
+    bare = []
+    for rid, host, kind in names:
+        state = covered.get(rid, missing)
+        if host:
+            FRONTS[host.lower()] = (r.name, state)
+            if kind:
+                r.endpoint(host, EXT, "Front Door custom domain")
+            if state == "No WAF":
+                bare.append(host)
+    if not err:
+        r.test(not bare and bool(policies), "WAF is attached", f"Without WAF: {', '.join(bare) or 'none'}. "
+               f"Security policies: {len(policies or [])}", "Attach a WAF policy to every domain", "2", "13.10")
+    best = next((x for x in ("Prevention", "Detection only", "WAF not confirmed") if x in covered.values()), missing)
+    groups, err = child(r.id, "originGroups", "2023-05-01")
+    for g in groups or []:
+        origins, err3 = child(g["id"], "origins", "2023-05-01")
+        err = err or err3
+        for o in origins or []:
+            ORIGINS[str(dig(o, "properties", "hostName")).lower()] = (r.name, best)
+    if err:
+        r.add(UNCHECKED, "Origins are listed", err, "Check the Origin groups page", "2", "13.10")
+
+
+def classic_front(r):
+    """Front Door (classic) and classic CDN endpoints."""
+    best = "No WAF"
+    for f in rows(r.p, "frontendEndpoints"):
+        state = waf_state(dig(f, "properties", "webApplicationFirewallPolicyLink", "id"))
+        best = state if state != "No WAF" else best
+        FRONTS[str(dig(f, "properties", "hostName")).lower()] = (r.name, state)
+    if r.p.get("hostName"):
+        best = waf_state(dig(r.p, "webApplicationFirewallPolicyLink", "id"))
+        FRONTS[r.p["hostName"].lower()] = (r.name, best)
+    for pool in rows(r.p, "backendPools"):
+        for b in rows(pool, "properties", "backends"):
+            ORIGINS[str(b.get("address")).lower()] = (r.name, best)
+    for o in rows(r.p, "origins"):
+        ORIGINS[str(dig(o, "properties", "hostName")).lower()] = (r.name, best)
 
 
 def traffic_manager(r):
@@ -877,6 +1056,7 @@ HANDLERS = {
     "microsoft.machinelearningservices/workspaces/onlineendpoints": ml_endpoint, "microsoft.cache/redis": redis,
     "microsoft.databricks/workspaces": databricks, "microsoft.dashboard/grafana": grafana,
     "microsoft.automation/automationaccounts": automation, "microsoft.cdn/profiles": front_door,
+    "microsoft.network/frontdoors": classic_front, "microsoft.cdn/profiles/endpoints": classic_front,
 }
 # These describe their own endpoints, so the general exposure check is skipped.
 OWN = {
@@ -984,15 +1164,15 @@ def kubernetes(context):
         r.add(PASS if tls else REVIEW, "Ingress uses TLS", f"TLS section: {tls}",
               "Add TLS, or confirm it ends at an approved proxy", "3", "3.10")
         if level != INT:
-            r.add(REVIEW, "External endpoint is justified and protected", level,
-                  "Confirm an identity-aware proxy covers it and it cannot be reached directly", "1, 2", "4.8, 13.10")
+            r.add(REVIEW, "Public endpoint has a documented reason", level,
+                  "Record the owner and reason, or make it private", "1, 2", "4.8, 13.10")
     for g in get("gateways.gateway.networking.k8s.io", optional=True) or []:
         r = obj(g, "Kubernetes gateway")
         level = level_of([x.get("value") for x in rows(g, "status", "addresses")])
         for x in rows(g, "spec", "listeners"):
             r.endpoint(f"{x.get('hostname') or '*'}:{x.get('port')}", level)
         if level != INT:
-            r.add(REVIEW, "External endpoint is justified and protected", level, "Confirm an identity-aware proxy covers it", "1, 2",
+            r.add(REVIEW, "Public endpoint has a documented reason", level, "Record the owner and reason, or make it private", "1, 2",
                   "4.8, 13.10")
     spaces, policies, pods = get("namespaces"), get("networkpolicies"), get("pods")
     if spaces is not None and policies is not None:
@@ -1018,31 +1198,186 @@ def kubernetes(context):
                               "Remove the setting, and enforce a pod security standard", "3, 4", "4.1, 16.7")
 
 
-# ---------- DNS ----------
+# ---------- DNS, connection test and protection ----------
 
 _seen = {}
 
 
-def lookup(host):
+def resolve(host):
+    """(answer, addresses, names in the CNAME chain)"""
     host = to_host(host.split(" ")[0]) or ""
-    if not host or host.startswith("*") or is_private(host) is not None or host.endswith("cluster.local"):
-        return ""
+    if not host or host.startswith("*") or host.endswith("cluster.local"):
+        return "", [], []
+    if is_private(host) is not None:
+        return "", [host], []
     if host not in _seen:
+        names = []
         try:
-            ips = {x[4][0] for x in socket.getaddrinfo(host, None)}
-            _seen[host] = "Private IP" if all(is_private(i) for i in ips) else "Public IP"
+            name, aliases, _ = socket.gethostbyname_ex(host)
+            names = [n.lower().rstrip(".") for n in [name, *aliases] if n.lower().rstrip(".") != host]
         except (OSError, UnicodeError):
-            _seen[host] = "Not found"
+            pass
+        try:
+            ips = sorted({x[4][0] for x in socket.getaddrinfo(host, None)})
+            _seen[host] = ("Private IP" if all(is_private(i) for i in ips) else "Public IP", ips, names)
+        except (OSError, UnicodeError):
+            _seen[host] = ("Not found", [], names)
     return _seen[host]
+
+
+def lookup(host):
+    return resolve(host)[0]
+
+
+def http_text(code, location):
+    """Plain words for a status code."""
+    words = {200: "opens", 301: "redirect", 302: "redirect", 303: "redirect", 307: "redirect", 308: "redirect",
+             400: "bad request", 401: "sign-in needed", 403: "access denied", 404: "page not found",
+             405: "method not allowed", 429: "too many requests", 500: "server error", 502: "bad gateway",
+             503: "unavailable", 504: "gateway timeout"}
+    kind = {1: "information", 2: "success", 3: "redirect", 4: "request refused", 5: "server error"}
+    to = to_host(location or "")
+    return f"{code} {words.get(code) or kind.get(code // 100, 'unknown')}" + (f" to {to}" if to else "")
+
+
+def probe(x):
+    """One web request, or one TCP connection for databases. Returns (answer, HTTP status, headers)."""
+    host = to_host(x["endpoint"].split(" ")[0]) or ""
+    if x["exposure"] == INT:
+        return "Not tested", "Not applicable", {}
+    if x["type"] in NO_TEST:
+        return "Not tested", "Skipped, may be a shared or third-party host", {}
+    if not host or host.startswith("*") or is_private(host):
+        return "Not tested", "Not tested", {}
+    ips = resolve(host)[1]
+    where = " (internal network, not internet)" if ips and all(is_private(i) for i in ips) else ""
+    if x["type"] in PORTS:
+        try:
+            with socket.create_connection((host, PORTS[x["type"]]), 8):
+                return f"Yes, port {PORTS[x['type']]}{where}", "Not a web service", {}
+        except OSError:
+            return "No answer", "Not a web service", {}
+
+    def ask(method, context):
+        conn = http.client.HTTPSConnection(host, timeout=8, context=context)
+        try:
+            conn.request(method, "/", headers={"User-Agent": "azure-zt-report (authorized check)"})
+            reply = conn.getresponse()
+            return reply.status, {k.lower(): v for k, v in reply.getheaders()}
+        finally:
+            conn.close()
+
+    context, note = ssl.create_default_context(), ""
+    try:
+        try:
+            code, headers = ask("HEAD", context)
+        except ssl.SSLCertVerificationError:
+            # Still read the status code. Nothing private is sent.
+            context, note = ssl._create_unverified_context(), ", certificate problem"
+            code, headers = ask("HEAD", context)
+        if code in (405, 501):  # some servers do not support HEAD
+            code, headers = ask("GET", context)
+    except (OSError, http.client.HTTPException):
+        return ("Yes" + note + where, "No HTTP status", {}) if note else ("No answer", "No answer", {})
+    return "Yes" + note + where, http_text(code, headers.get("location")) + where, headers
+
+
+def is_iap(name):
+    return any(name == h or name.endswith("." + h) for h in ARGS.iap_host)
+
+
+def protect(x, headers):
+    """Fill in the public, WAF, Cloudflare, IAP and direct access columns for one endpoint."""
+    host = (to_host(x["endpoint"].split(" ")[0]) or x["endpoint"].split(" ")[0]).lower()
+    web, maybe = x["type"] in WEB, x["type"] in MAYBE_WEB
+    state, why, scm = LOCKS.get(x["rid"], ("", "", False))
+    if ".scm." in host and not scm:
+        state, why = "Open", ""
+    if x["exposure"] == EXT and state in ("Listed", "Proxy only", "Weak"):
+        x["exposure"] = LIM
+    x["public"] = {EXT: "Yes", LIM: "Limited", INT: "No", UNK: "Unknown"}[x["exposure"]]
+    if x["exposure"] == INT or not (web or maybe):
+        x.update(azure_waf="Not applicable", cloudflare="Not applicable", iap="Not applicable",
+                 direct_access="Not applicable")
+        return
+    _, ips, names = resolve(host) if ARGS.resolve or ARGS.probe else ("", [], [])
+    # An internal DNS answer says nothing about what the internet sees, so it must not count as "No".
+    internal_dns = bool(ips) and all(is_private(i) for i in ips) and not is_private(host)
+    looked = bool(headers) or (bool(ips or names) and not internal_dns)
+    unseen = "Not checked, internal DNS answer" if internal_dns else "Not checked"
+    server = headers.get("server", "").lower()
+    to = to_host(headers.get("location", "")) or ""
+
+    # Azure WAF: from Azure settings first, then from DNS and response headers.
+    front, origin = FRONTS.get(host), ORIGINS.get(host)
+    if front:
+        waf = f"{front[1]} ({front[0]})"
+    elif origin:
+        waf = f"Behind {origin[0]}: {origin[1]}"
+    elif any(n.endswith((".azurefd.net", ".azureedge.net")) for n in names) or "x-azure-ref" in headers:
+        waf = "Front Door seen, WAF not confirmed"
+    elif "application-gateway" in server:
+        waf = "App Gateway seen, WAF not confirmed"
+    else:
+        waf = "Not found"
+    # Cloudflare: public DNS or response headers. Its WAF rules cannot be read from Azure.
+    direct_cf = any(inside(i, CLOUDFLARE) for i in ips) or "cf-ray" in headers or server == "cloudflare" \
+        or any(n.endswith(".cdn.cloudflare.net") for n in names)
+    cf = "Yes" if direct_cf else "Yes, app accepts only Cloudflare" if state == "Proxy only" and "Cloudflare" in why \
+        else "No" if looked else unseen
+    # IAP: only if the user described it.
+    direct_iap = any(inside(i, IAP_NETS) for i in ips) or any(is_iap(n) for n in [host, *names]) or (to and is_iap(to))
+    known = bool(ARGS.iap_host or IAP_NETS)
+    iap = "Yes" if direct_iap else f"Yes, app accepts only {ARGS.iap_name}" if state == "Proxy only" and \
+        ARGS.iap_name in why else "Not checked" if not known else "No" if looked else unseen
+
+    good_front = bool(front and front[1] == "Prevention")
+    strong = [n for n, ok in (("Azure WAF", good_front), ("Cloudflare", direct_cf), (ARGS.iap_name, direct_iap)) if ok]
+    if state == "Proxy only":
+        bypass = f"Blocked, accepts only {why}"
+    elif state == "Weak":
+        bypass = f"Partly blocked: {why}"
+    elif state == "Listed":
+        bypass = f"Limited, {why}"
+    elif strong or front:
+        bypass = "Check the app behind it"
+    else:
+        bypass = "Possible"
+    x.update(azure_waf=waf, cloudflare=cf, iap=iap, direct_access=bypass)
+    x["protected"] = bool(strong) or state == "Proxy only"
+    if not web:
+        return
+
+    r = shell("Web protection", x["resource"], x["group"], x["type"])
+    seen = f"{host}: Azure WAF {waf}; Cloudflare {cf}; {ARGS.iap_name} {iap}"
+    check = "Public web endpoint is behind a WAF or IAP"
+    if strong or (state == "Proxy only" and why != "private network"):
+        r.add(PASS, check, seen, "", "2", "13.10")
+    elif origin and origin[1] == "Prevention":
+        r.add(GAP, "WAF cannot be bypassed", f"{host} is behind {origin[0]}, but the app may also be reached directly. Direct access: {bypass}",
+              "Accept traffic only from the WAF or IAP, using access rules or a private endpoint", "2, 3", "12.2, 13.10")
+    elif (front and front[1] == "Detection only") or (origin and origin[1] == "Detection only"):
+        r.add(GAP, check, seen + ". Detection logs attacks but does not block them", "Use Prevention mode", "2", "13.10")
+    elif "not confirmed" in waf or cf.startswith("Not checked") or iap.startswith("Not checked"):
+        r.add(REVIEW, check, seen, "Run again with --resolve and the --iap options from outside the internal network, or confirm by hand", "2", "13.10")
+    else:
+        r.add(GAP, check, seen, "Put it behind the approved WAF or IAP, or make it private", "2", "13.10")
+    if (direct_cf or direct_iap) and x["rid"] and state in ("Open", "Listed", "Weak"):
+        r.add(GAP if state == "Open" else REVIEW, "WAF cannot be bypassed",
+              f"{host} goes through {' and '.join(strong)}, but the app also accepts other traffic. {why}".strip(),
+              "Accept traffic only from the WAF or IAP", "2, 3", "12.2, 13.10")
 
 
 # ---------- output ----------
 
 F_COLS = ["status", "priority", "area", "type", "resource", "group", "check", "detail", "fix", "cis"]
-E_COLS = ["exposure", "type", "resource", "group", "endpoint", "private_endpoints", "owner_tag", "dns"]
+E_COLS = ["public", "http_status", "type", "resource", "group", "endpoint",
+          "azure_waf", "cloudflare", "iap", "direct_access",
+          "dns", "answers", "private_endpoints", "owner_tag"]
 T_COLS = ["type", "count", "coverage"]
 TITLES = {"cis": "CIS v8.1", "private_endpoints": "Private endpoints", "owner_tag": "Owner tag",
-          "dns": "DNS from here"}
+          "dns": "DNS from here", "public": "Public?", "azure_waf": "Azure WAF", "iap": "IAP",
+          "direct_access": "Direct access to the app", "answers": "Answers from here", "http_status": "HTTP status"}
 
 
 def title(c):
@@ -1068,17 +1403,17 @@ def write_html(path, scope, sub, types):
             return "<p>None found.</p>"
         head = "".join(f"<th>{e(title(c))}</th>" for c in cols)
         body = "".join("<tr>" + "".join(
-            f'<td class="{e(r[c]).replace(" ", "")}">{e(r[c])}</td>' if c in ("status", "exposure")
+            f'<td class="{e(r[c]).replace(" ", "")}">{e(r[c])}</td>' if c in ("status", "public")
             else f"<td>{e(r[c])}</td>" for c in cols) + "</tr>" for r in data)
         return f'<div class="wrap"><table><tr>{head}</tr>{body}</table></div>'
 
     count = {s: sum(f["status"] == s for f in findings) for s in ORDER}
     seen = {x: sum(p["exposure"] == x for p in endpoints) for x in LEVELS}
+    sites = [x for x in endpoints if x["type"] in WEB and x["exposure"] != INT]
     cards = "".join(f"<div><b>{n}</b>{e(t)}</div>" for t, n in (
-        ("External endpoints", seen[EXT]), ("Restricted", seen[LIM]), ("Unknown", seen[UNK]), ("Internal", seen[INT]),
+        ("Public", seen[EXT]), ("Limited", seen[LIM]), ("Unknown", seen[UNK]), ("Private", seen[INT]),
+        ("Public web endpoints", len(sites)), ("With WAF or IAP", sum(bool(x.get("protected")) for x in sites)),
         ("Gaps", count[GAP]), ("To review", count[REVIEW]), ("Not checked", count[UNCHECKED])))
-    outside = [x for x in endpoints if x["exposure"] != INT]
-    inside = [x for x in endpoints if x["exposure"] == INT]
     page = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width"><title>Azure endpoint report</title><style>
 body{{font:15px/1.5 Segoe UI,Arial,sans-serif;margin:32px auto;max-width:1400px;padding:0 20px;color:#1b1f24;background:#fff}}
@@ -1086,23 +1421,35 @@ h1{{margin-bottom:4px}}h2{{margin-top:36px}}.cards{{display:flex;flex-wrap:wrap;
 .cards div{{border:1px solid #d5d9de;border-radius:6px;padding:12px 20px}}.cards b{{display:block;font-size:28px}}
 .wrap{{overflow-x:auto}}table{{border-collapse:collapse;width:100%;font-size:13px}}
 th,td{{text-align:left;vertical-align:top;padding:7px;border-bottom:1px solid #e3e6ea;overflow-wrap:anywhere;min-width:70px}}
-th{{background:#f3f4f6;overflow-wrap:normal}}.Gap,.External{{color:#b42318;font-weight:600}}
-.Pass,.Internal{{color:#18703a;font-weight:600}}.Review,.Restricted,.Unknown,.Notchecked{{color:#8a5a00;font-weight:600}}
+th{{background:#f3f4f6;overflow-wrap:normal}}.Gap,.Yes{{color:#b42318;font-weight:600}}
+.Pass,.No{{color:#18703a;font-weight:600}}.Review,.Limited,.Unknown,.Notchecked{{color:#8a5a00;font-weight:600}}
 </style></head><body><h1>Azure endpoint and zero trust report</h1>
 <p>Subscription: {e(sub)}<br>Scope: {e(scope)}<br>Created: {datetime.datetime.now().astimezone():%d %b %Y %H:%M %Z}</p>
 <div class="cards">{cards}</div>
-<p>Exposure comes from Azure settings. It is not proof that an endpoint can or cannot be reached. "Not checked" is not a
-pass. One service can appear on several rows. Contains internal details: share only in approved locations.</p>
-<h2>External, restricted and unknown endpoints</h2>{table(outside, E_COLS)}
+<p>"Public?" comes from Azure settings. "HTTP status" and "Answers from here" are live tests and are filled in only
+with --probe. An answer does not mean access: 401 and 403 mean the service replied but refused the request. "Not found" for a WAF means this script did not see one. It may be in
+a subscription that your account cannot read. "Not checked" is not a pass. One service can appear on several rows. Contains internal details: share only in approved locations.</p>
+<h2>All endpoints: public or not, and what protects them</h2>{table(endpoints, E_COLS)}
 <h2>Gaps and items to review</h2>{table([f for f in findings if f["status"] != PASS], F_COLS)}
-<h2>Internal endpoints</h2>{table(inside, E_COLS)}
 <h2>Resource types found</h2>{table(types, T_COLS)}
 <h2>Passed checks</h2>{table([f for f in findings if f["status"] == PASS], ["area", "type", "resource", "check", "detail"])}
-<h2>Still to check by hand</h2><p>Proxy and WAF coverage and bypass, outbound traffic, MFA and PIM, critical findings and SLA, real
+<h2>Still to check by hand</h2><p>Cloudflare WAF rules, IAP sign-in policy, outbound traffic, MFA and PIM, critical findings and SLA, real
 data in dev and test, content filters, logging, pipeline secrets, approved deviations, and anything your account cannot
 see, such as shared gateways and DNS.</p></body></html>"""
     with open(path, "w", encoding="utf-8") as f:
         f.write(page)
+
+
+def new_folder(path):
+    """Never overwrite an earlier report: zt-report, zt-report-2, zt-report-3 ..."""
+    base, number = path.rstrip("/\\") or path, 1
+    while True:
+        name = base if number == 1 else f"{base}-{number}"
+        try:
+            os.makedirs(name, mode=0o700)  # private to you on Linux, macOS and Cloud Shell
+            return name
+        except FileExistsError:
+            number += 1
 
 
 def coverage(t):
@@ -1117,10 +1464,23 @@ def main():
     ap.add_argument("--all", action="store_true", help="check the whole current subscription")
     ap.add_argument("--kubectl", action="store_true", help="also check the current kubectl cluster")
     ap.add_argument("--resolve", action="store_true", help="look up each host name in DNS from this machine")
-    ap.add_argument("--out", default="zt-report", help="output folder")
+    ap.add_argument("--probe", action="store_true",
+                    help="open one connection to each public endpoint (get approval first)")
+    ap.add_argument("--iap-host", action="append", default=[], help="host name of your IAP (repeatable)")
+    ap.add_argument("--iap-cidr", action="append", default=[], help="IP range of your IAP (repeatable)")
+    ap.add_argument("--iap-name", default="IAP", help="name to show in the report")
+    ap.add_argument("--owner-tag", action="append", default=[], help="your owner tag name, if it is unusual (repeatable)")
+    ap.add_argument("--show-owner", action="store_true", help="show owner tag values, which can be personal names")
+    ap.add_argument("--out", default="zt-report", help="output folder. If it exists, a number is added: zt-report-2")
     ARGS = ap.parse_args()
     if not ARGS.group and not ARGS.all:
         ap.error("give at least one -g GROUP, or --all")
+    ARGS.owner_tag = [t.lower() for t in ARGS.owner_tag]
+    ARGS.iap_host = [h.lower().strip().lstrip("*.").rstrip(".") for h in ARGS.iap_host if h.strip("*. ")]
+    try:
+        IAP_NETS.extend(ipaddress.ip_network(c, strict=False) for c in ARGS.iap_cidr)
+    except ValueError as e:
+        ap.error(f"--iap-cidr: {e}")
 
     account, err = az("account", "show")
     if err:
@@ -1139,6 +1499,9 @@ def main():
             shell("Inventory", name, name, "Resource group").add(
                 UNCHECKED, "Could read the resource group", err, "Check the name, subscription and your access", "1", "1.1")
             continue
+        found, _ = az("group", "show", "-n", group) if group else az("group", "list")
+        for g in found if isinstance(found, list) else [found or {}]:
+            GROUP_TAGS[str(g.get("name")).lower()] = g.get("tags") or {}
         new = [r for r in data or [] if r["id"].lower() not in listed]
         listed.update({r["id"].lower(): r for r in new})
         todo = [r for r in new if r.get("type", "").lower() not in NO_ENDPOINT]
@@ -1149,7 +1512,7 @@ def main():
                     Res(r).add(UNCHECKED, "Resource could be read", err or "no data", "Check your access", "1", "1.1")
                     continue
                 full.setdefault("type", r.get("type"))
-                full.setdefault("tags", r.get("tags"))
+                full["tags"] = full.get("tags") or r.get("tags")
                 full["id"] = r["id"]
                 cache[r["id"].lower()] = full
                 extra = dig(full, "properties", "nodeResourceGroup")
@@ -1175,11 +1538,20 @@ def main():
     for x in endpoints:
         unique.setdefault((x["type"], x["group"], x["resource"], x["endpoint"], x["exposure"]), x)
     endpoints[:] = sorted(unique.values(), key=lambda x: (LEVELS[x["exposure"]], x["type"], x["resource"], x["endpoint"]))
-    if ARGS.resolve:
+    if ARGS.resolve or ARGS.probe:
         print("Looking up host names ...")
         with ThreadPoolExecutor(12) as pool:
             for x, answer in zip(endpoints, pool.map(lambda x: lookup(x["endpoint"]), endpoints)):
                 x["dns"] = answer
+    replies = [("Not tested", "Not applicable" if x["exposure"] == INT else "Not tested", {}) for x in endpoints]
+    if ARGS.probe:
+        print("Testing public endpoints, one connection each ...")
+        with ThreadPoolExecutor(6) as pool:
+            replies = list(pool.map(probe, endpoints))
+    for x, (answer, status, headers) in zip(endpoints, replies):
+        x["answers"], x["http_status"] = answer, status
+        protect(x, headers)
+    endpoints.sort(key=lambda x: (LEVELS[x["exposure"]], x["type"], x["resource"], x["endpoint"]))
 
     counts = {}
     for r in listed.values():
@@ -1192,7 +1564,7 @@ def main():
                 "Check this service by hand and add it to the checklist", "1", "1.1")
 
     findings.sort(key=lambda f: (ORDER[f["status"]], f["priority"] != "High", f["area"], f["resource"], f["check"]))
-    os.makedirs(ARGS.out, exist_ok=True)
+    ARGS.out = new_folder(ARGS.out)
     write_csv(os.path.join(ARGS.out, "findings.csv"), findings, F_COLS)
     write_csv(os.path.join(ARGS.out, "endpoints.csv"), endpoints, E_COLS)
     write_csv(os.path.join(ARGS.out, "resource_types.csv"), types, T_COLS)
@@ -1200,11 +1572,13 @@ def main():
                account.get("name"), types)
     ext = sum(x["exposure"] == EXT for x in endpoints)
     inn = sum(x["exposure"] == INT for x in endpoints)
-    print(f"Endpoints: {len(endpoints)} (external {ext}, internal {inn}, restricted or unknown {len(endpoints) - ext - inn})")
+    sites = [x for x in endpoints if x["type"] in WEB and x["exposure"] != INT]
+    print(f"Endpoints: {len(endpoints)} (public {ext}, private {inn}, limited or unknown {len(endpoints) - ext - inn})")
+    print(f"Public web endpoints: {len(sites)}, with WAF or IAP confirmed: {sum(bool(x.get('protected')) for x in sites)}")
     print(f"Gaps: {sum(f['status'] == GAP for f in findings)}  Not checked: {sum(f['status'] == UNCHECKED for f in findings)}")
     print(f"Report saved in: {os.path.abspath(ARGS.out)}")
 
 
-ARGS = argparse.Namespace(resolve=False)
+ARGS = argparse.Namespace(resolve=False, probe=False, iap_host=[], iap_cidr=[], iap_name="IAP", owner_tag=[], show_owner=False)
 if __name__ == "__main__":
     main()

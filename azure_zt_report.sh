@@ -13,6 +13,7 @@
 #   bash azure_zt_report.sh -g my-dev-rg -g my-test-rg -o zt-report-bash
 #   bash azure_zt_report.sh --all
 set -uo pipefail
+umask 077  # reports are private to you
 
 usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; }
 
@@ -233,6 +234,9 @@ if ! jq -s -L "$tmp" --slurpfile failed "$tmp/failed" -f "$tmp/main.jq" "$tmp/re
   echo "Could not analyse the data. Use azure_zt_report.py instead." >&2; exit 1
 fi
 
+# Never overwrite an earlier report: zt-report-bash, zt-report-bash-2, ...
+base="${out%/}"; out="$base"; n=1
+while [ -e "$out" ]; do n=$((n + 1)); out="$base-$n"; done
 mkdir -p "$out" || exit 1
 # A leading quote stops spreadsheet apps reading a value as a formula.
 to_csv='def safe: tostring | if test("^[=+@-]") then "\u0027" + . else . end;
